@@ -113,7 +113,7 @@ footer b{color:var(--ink);font-weight:600}
 <p><b>How precise it gets.</b> The solver itself is exact — given clean timings it lands on the true point. What limits it is jitter: 1 ms of timing noise is 100 km of range. In practice a stable connection resolves to a few tens of kilometres, a noisy one to a few hundred. The figure quoted after the coordinates is this run's own uncertainty, measured by how far the answer can move before it stops explaining the readings — not a fixed guess.</p>
 <p><b>What it can't do.</b> Estimates land within a few tens of kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
 
-<footer>Runs entirely in your browser — nothing is sent anywhere or stored. <a href="https://github.com/EricSpencer00/tof-audit">Source</a> &middot; <a href="https://ericspencer.us/">Eric Spencer</a></footer>
+<footer>Runs entirely in your browser. HTTP requests are sent to data centers around the world (AWS S3 regions), but the developer does not store or log any results. <a href="https://github.com/EricSpencer00/tof-audit">Source</a> &middot; <a href="https://ericspencer.us/">Eric Spencer</a></footer>
 </div>
 
 <script type="importmap">
