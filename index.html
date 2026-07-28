@@ -477,16 +477,6 @@ if (renderer) {
 
   // --- transient effects ------------------------------------------------
   const fx = [];                 // {mesh, born, life, kind}
-  const ringGeo = new THREE.RingGeometry(0.94, 1, 96);
-
-  function ringAt(p, color, opacity){
-    const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({
-      color, transparent:true, opacity, side:THREE.DoubleSide, depthWrite:false}));
-    m.position.copy(p);
-    m.lookAt(p.clone().multiplyScalar(2));
-    world.add(m);
-    return m;
-  }
 
   // a great-circle cap of angular radius `ang` around a point.
   // the cap is what a round trip actually bounds: everything inside it is
@@ -525,6 +515,27 @@ if (renderer) {
     return line;
   }
 
+  // an expanding pulse: a geodesic circle that races out from the data center
+  // along the sphere and dies exactly at the reach the round trip allows —
+  // the wavefront of that probe made visible.
+  function pulseAt(a, angTarget){
+    const line = capAt(a.lat, a.lon, 1e-4, ACCENT, 0.75);
+    fx.push({mesh:line, born:clock.elapsedTime, kind:'pulse',
+             target:angTarget, life:0.7 + angTarget*0.45});
+    return line;
+  }
+
+  // each probed city keeps one thin circle at exactly the reach its round trip
+  // allows — the constraint itself, drawn. Their intersection is the lens.
+  function syncCircle(rec){
+    if(!rec.circle){
+      rec.circle = capAt(rec.a.lat, rec.a.lon, rec.ang, ACCENT, 0.5);
+      persistent.push(rec.circle);
+    } else {
+      writeCap(rec.circle.geometry, rec.circle.userData.frame, rec.ang);
+    }
+  }
+
   // max distance the wire allows, as an angle on the sphere
   const kmToAngle = km => Math.min(Math.PI*0.98, km/R_EARTH);   // km is already great-circle
 
@@ -560,13 +571,13 @@ if (renderer) {
         for (int i = 0; i < ${MAXA}; i++){
           if (i >= uN) break;
           float a = acos(clamp(dot(n, uC[i]), -1.0, 1.0));
-          float slack = 0.02 + 0.08 * uA[i];
+          float slack = 0.012 + 0.03 * uA[i];
           margin = min(margin, (uA[i] - a) / slack);
         }
         if (margin < -1.0) discard;            // some probe truly rules this out
         float ok  = smoothstep(-1.0, 0.0, margin);
-        float rim = smoothstep(0.75, 0.0, abs(margin));
-        gl_FragColor = vec4(uCol, ok * (0.22 + 0.34 * rim));
+        float rim = smoothstep(0.30, 0.0, abs(margin));
+        gl_FragColor = vec4(uCol, ok * (0.14 + 0.42 * rim));
       }`
   });
   const feasible = new THREE.Mesh(shellGeo, feasibleMat);
@@ -618,6 +629,7 @@ if (renderer) {
         d = Math.atan2(Math.sin(d), Math.cos(d));
         spin += d * Math.min(1, dt*2.2);
         tilt += (autoTarget.tilt - tilt) * Math.min(1, dt*2.2);
+        if(clock.elapsedTime > autoTarget.hold) autoTarget = null;
       } else spin += autoSpeed*dt;
     }
     world.rotation.set(tilt, spin, 0);
@@ -631,6 +643,7 @@ if (renderer) {
       if(rec.ang - rec.target > 1e-4){
         rec.ang += (rec.target - rec.ang) * Math.min(1, dt*2.6);
         feasibleMat.uniforms.uA.value[rec.slot] = rec.ang;
+        syncCircle(rec);
       }
     }
     renderer.render(scene, camera);
@@ -644,14 +657,14 @@ if (renderer) {
         if(f.kind==='draw'){                 // arcs stay on the globe when drawn
           f.mesh.geometry.setDrawRange(0, Infinity);
         } else {
-          world.remove(f.mesh); f.mesh.material.dispose();   // ring geometry is shared
+          world.remove(f.mesh); f.mesh.geometry.dispose(); f.mesh.material.dispose();
         }
         fx.splice(i,1); continue;
       }
-      if(f.kind==='ping'){
-        const s = 0.02 + age*0.16;
-        f.mesh.scale.setScalar(s);
-        f.mesh.material.opacity = 0.7*(1-age);
+      if(f.kind==='pulse'){
+        const e = 1 - (1-age)*(1-age);          // ease-out: fast launch, soft landing
+        writeCap(f.mesh.geometry, f.mesh.userData.frame, Math.max(1e-4, e*f.target));
+        f.mesh.material.opacity = 0.75*(1-age*age);
       } else if(f.kind==='draw'){
         const n = f.mesh.geometry.attributes.position.count;
         f.mesh.geometry.setDrawRange(0, Math.max(2, Math.floor(age*n)));
@@ -686,6 +699,11 @@ if (renderer) {
       // a faster sample can only tighten the constraint, never loosen it
       const ang = kmToAngle(km);
       rec.target = rec.target ? Math.min(rec.target, ang) : ang;
+      // one wavefront at a time per city, racing out to the current best reach
+      if(!fx.some(f => f.kind==='pulse' && f.mesh.userData.host===a.host)){
+        const p = pulseAt(a, rec.target);
+        if(p) p.userData.host = a.host;
+      }
     },
     range(a, km){
       const rec = anchorFor.get(a.host); if(!rec) return;
@@ -695,6 +713,7 @@ if (renderer) {
         rec.target = kmToAngle(km);
         rec.ang = Math.max(rec.ang, rec.target);
         feasibleMat.uniforms.uA.value[rec.slot] = rec.ang;
+        syncCircle(rec);
       }
     },
     fix(f, anchors, name){
@@ -710,19 +729,22 @@ if (renderer) {
         persistent.push(line);
         fx.push({mesh:line, born:clock.elapsedTime + i*0.08, life:0.9, kind:'draw'});
       });
-      // swing the located point to face the camera
-      autoTarget = {spin: Math.PI/2 - (f.lon+180)*Math.PI/180, tilt: f.lat*Math.PI/180};
-      setTimeout(()=>{ autoTarget=null; }, 2600);
+      // swing the located point to face the camera and hold there — drifting
+      // away seconds after convergence made the lock look like a glitch
+      autoSpeed = 0;
+      autoTarget = {spin: Math.PI/2 - (f.lon+180)*Math.PI/180, tilt: f.lat*Math.PI/180,
+                    hold: clock.elapsedTime + 2.6};   // rendered time, not wall time
     },
     reset(){
       for(const m of persistent.splice(0)){ world.remove(m); m.geometry.dispose?.(); m.material.dispose(); }
-      for(const f of fx.splice(0)){ world.remove(f.mesh); f.mesh.material.dispose(); }
+      for(const f of fx.splice(0)){ world.remove(f.mesh); f.mesh.geometry.dispose?.(); f.mesh.material.dispose(); }
       for(const r of reaches.splice(0)){
-        r.slot=undefined; r.ang=Math.PI; r.target=Math.PI;
+        r.slot=undefined; r.ang=Math.PI; r.target=Math.PI; r.circle=undefined;
       }
       feasibleMat.uniforms.uN.value = 0;
       feasibleMat.uniforms.uA.value.fill(Math.PI);
       for(const [,r] of anchorFor){ r.live=false; r.mesh.scale.setScalar(1); r.mesh.material.color.copy(DIM); }
+      autoSpeed = reduced ? 0 : 0.055;
       statusEl.textContent='probing…';
     }
   };
