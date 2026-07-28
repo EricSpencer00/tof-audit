@@ -110,7 +110,8 @@ footer b{color:var(--ink);font-weight:600}
 
 <h2>Notes</h2>
 <p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Not all of that time is flight: about 15 ms goes to connection setup and the server answering, and the fiber between two cities runs roughly 1.35&times; longer than the straight line between them. Take those out, halve what's left, and multiply by 200 km/ms — that is how far the patch spreads from each city on the globe. Do it against eight cities at once and the patch they all share is the ground you are standing on. Congestion and detours only ever make a link look <i>longer</i>, so a short round trip is proof of nearness that cannot be faked in software.</p>
-<p><b>What it can't do.</b> Estimates land within a few hundred kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
+<p><b>How precise it gets.</b> The solver itself is exact — given clean timings it lands on the true point. What limits it is jitter: 1 ms of timing noise is 100 km of range. In practice a stable connection resolves to a few tens of kilometres, a noisy one to a few hundred. The figure quoted after the coordinates is this run's own uncertainty, measured by how far the answer can move before it stops explaining the readings — not a fixed guess.</p>
+<p><b>What it can't do.</b> Estimates land within a few tens of kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
 
 <footer>Runs entirely in your browser — nothing is sent anywhere or stored. <a href="https://github.com/EricSpencer00/tof-audit">Source</a> &middot; <a href="https://ericspencer.us/">Eric Spencer</a></footer>
 </div>
@@ -201,16 +202,22 @@ function probe(host, timeout=4000){
   });
 }
 
-async function measure(node, samples=4){
+// The true propagation floor is the minimum of many samples — every other sample
+// is that floor plus queuing. So keep sampling while the minimum is still
+// dropping, and stop once it has settled: more samples where the link is noisy,
+// fewer where it was clean on the first try.
+async function measure(node, {min=3, max=9, settle=2, epsilon=0.6}={}){
   window.globe?.activate(node.a);
   await probe(node.a.host);              // warm DNS/TCP/TLS, discard
-  let best=Infinity;
-  for(let i=0;i<samples;i++){
+  let best=(node.rtt ?? Infinity), stable=0;
+  for(let i=0;i<max;i++){
     const t=await probe(node.a.host);
-    if(t!==null) best=Math.min(best,t);
+    if(t!==null && t < best-epsilon){ best=Math.min(best,t); stable=0; }
+    else stable++;
     node.rttEl.textContent = best===Infinity ? '…' : Math.round(best)+' ms';
     node.el.classList.remove('pending');
     window.globe?.ping(node.a, best===Infinity ? null : rangeKm(best));
+    if(i+1>=min && stable>=settle) break;   // the floor has stopped moving
   }
   node.rtt = best===Infinity ? null : best;
   if(node.rtt===null){ node.rttEl.textContent='no route'; node.kmEl.textContent='—'; return; }
@@ -235,13 +242,16 @@ function residual(lat, lon, live, oh){
 
 // Overhead is the same stack on every probe, so fit it once per run rather than
 // assuming 15 ms — it is the single largest systematic error in the estimate.
+// The residual is convex in overhead, so a ternary search lands on it exactly;
+// stepping a fixed grid instead leaves tens of km of bias even on clean data.
 function fitAt(lat, lon, live){
-  let best=null;
-  for(let oh=0; oh<=40; oh+=2){
-    const err = residual(lat, lon, live, oh);
-    if(!best || err<best.err) best={err, oh};
+  let lo=0, hi=40;
+  for(let i=0;i<34;i++){
+    const m1 = lo+(hi-lo)/3, m2 = hi-(hi-lo)/3;
+    if(residual(lat,lon,live,m1) < residual(lat,lon,live,m2)) hi=m2; else lo=m1;
   }
-  return best;
+  const oh=(lo+hi)/2;
+  return {err:residual(lat,lon,live,oh), oh};
 }
 
 // Coarse sweep, then repeatedly tighten the box around the winner. The old
@@ -295,6 +305,12 @@ $('#run').addEventListener('click', async ()=>{
     n.bar.style.width='0'; n.fl.style.display='none'; });
 
   for(const n of nodes) await measure(n);
+
+  // The nearest links pin the answer down; distant ones barely move it. Spend a
+  // second round of samples on the three fastest to sharpen the floor there.
+  const sharpen = nodes.filter(n=>n.rtt!==null).sort((a,b)=>a.rtt-b.rtt).slice(0,3);
+  window.globe?.status('refining');
+  for(const n of sharpen) await measure(n, {min:3, max:10, settle:3, epsilon:0.4});
 
   const live=nodes.filter(n=>n.rtt!==null);
   const max=Math.max(...live.map(n=>n.rtt));
