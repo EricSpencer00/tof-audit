@@ -149,7 +149,12 @@ const CITIES = [
 
 const KM_PER_MS = 200;   // ~2/3 c in fibre
 const DETOUR = 1.35;     // real routes are longer than great-circle
-const OVERHEAD_MS = 15;  // TLS resumption + server handling: not propagation
+// Everything that isn't propagation: TLS resumption, server handling, and any
+// proxy or VPN hop the browser sits behind. It is the same on every probe, so it
+// behaves exactly like GPS clock bias — an unknown solved for alongside position,
+// not a constant. Runs behind a corporate proxy can carry hundreds of ms of it.
+let OVERHEAD_MS = 15;              // provisional until a run fits the real value
+const MAX_OVERHEAD = 400;          // proxies and VPN hops can be this expensive
 const R_EARTH = 6371;
 
 // A measured round trip is overhead + propagation along a route that is longer
@@ -245,7 +250,7 @@ function residual(lat, lon, live, oh){
 // The residual is convex in overhead, so a ternary search lands on it exactly;
 // stepping a fixed grid instead leaves tens of km of bias even on clean data.
 function fitAt(lat, lon, live){
-  let lo=0, hi=40;
+  let lo=0, hi=MAX_OVERHEAD;
   for(let i=0;i<34;i++){
     const m1 = lo+(hi-lo)/3, m2 = hi-(hi-lo)/3;
     if(residual(lat,lon,live,m1) < residual(lat,lon,live,m2)) hi=m2; else lo=m1;
@@ -326,6 +331,18 @@ $('#run').addEventListener('click', async ()=>{
   }
 
   const fix=locate(live);
+
+  // The fit knows what the stack costs; re-read every probe with that number so
+  // the ranges and the patches on the globe are the calibrated ones, not the
+  // provisional ones drawn while probing.
+  OVERHEAD_MS = fix.oh;
+  live.forEach(n=>{
+    const km = rangeKm(n.rtt);
+    n.kmEl.textContent = km >= HALF_WORLD ? 'unbounded'
+                       : Math.round(km).toLocaleString()+' km';
+    window.globe?.range(n.a, km);
+  });
+  window.globe?.status('overhead '+Math.round(fix.oh)+' ms');
   live.forEach(n=>{
     const floorMs = fix.oh + haversine(fix.lat,fix.lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2;
     n.fl.style.display='block';
