@@ -278,7 +278,7 @@ function locate(live){
   let radius = 0;
   for(let b=0; b<24; b++){
     const brg = b/24*Math.PI*2;
-    let lo=0, hi=4000;                              // km along this bearing
+    let lo=0, hi=9000;                              // km along this bearing
     for(let it=0; it<14; it++){
       const mid=(lo+hi)/2;
       const dLat = mid/111.32*Math.cos(brg);
@@ -340,6 +340,9 @@ $('#run').addEventListener('click', async ()=>{
 
   const prec = fix.radius < 100 ? 2 : fix.radius < 600 ? 1 : 0;
   const coord = `${Math.abs(fix.lat).toFixed(prec)}°${fix.lat<0?'S':'N'} ${Math.abs(fix.lon).toFixed(prec)}°${fix.lon<0?'W':'E'}`;
+  // if the answer can wander this far and still fit, the probes simply did not
+  // constrain it — say so rather than quoting a number that sounds like a bound
+  const loose = fix.radius >= 8900;
   const spread = fix.radius < 1 ? '<1' : Math.round(fix.radius).toLocaleString();
   const flagged = gap>1200;
   window.globe?.fix(fix, live.map(n=>n.a), near.name);
@@ -347,10 +350,10 @@ $('#run').addEventListener('click', async ()=>{
   $('#vbody').innerHTML = flagged
     ? `Fastest link is <b>${closest.a.city}</b> at <b>${Math.round(closest.rtt)} ms</b>, which places this
        browser within <b>${radius.toLocaleString()} km</b> of it. Best fit across all probes is
-       <b>${coord} &plusmn;${spread} km</b> — nearest major city <b>${near.name}</b>, about
+       <b>${coord}</b> ${loose?'(<b>poorly constrained</b> — the timings allow most of the planet)':`<b>&plusmn;${spread} km</b>`} — nearest major city <b>${near.name}</b>, about
        <b>${Math.round(gap).toLocaleString()} km</b> from <b>${dec[0]}</b> on file.
        No software setting can shorten a round trip, so the gap needs an explanation.`
-    : `Best fit across all probes is <b>${coord} &plusmn;${spread} km</b> — nearest major city
+    : `Best fit across all probes is <b>${coord}</b> ${loose?'(<b>poorly constrained</b>)':`<b>&plusmn;${spread} km</b>`} — nearest major city
        <b>${near.name}</b>, about <b>${Math.round(gap).toLocaleString()} km</b> from
        <b>${dec[0]}</b> on file, and inside this run's own uncertainty. Nothing to action.`;
   $('#verdict').className = 'verdict show '+(flagged?'flag':'clear');
