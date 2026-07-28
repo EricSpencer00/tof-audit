@@ -485,6 +485,15 @@ if (renderer) {
     }
     world.rotation.set(tilt, spin, 0);
 
+    stepFx(t);
+    for(const [,rec] of anchorFor){
+      if(rec.live) rec.mesh.scale.setScalar(1 + 0.35*Math.sin(t*6));
+    }
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+
+  function stepFx(t){
     for(let i=fx.length-1;i>=0;i--){
       const f=fx[i], age=(t-f.born)/f.life;
       if(age>=1){
@@ -511,15 +520,10 @@ if (renderer) {
         f.mesh.material.opacity = 0.85;
       }
     }
-    for(const [,rec] of anchorFor){
-      if(rec.live) rec.mesh.scale.setScalar(1 + 0.35*Math.sin(t*6));
-    }
-    renderer.render(scene, camera);
-    requestAnimationFrame(frame);
   }
   frame();
 
-  window.__dbg = {scene, world, camera, renderer, THREE};
+  window.__dbg = {scene, world, camera, renderer, THREE, fx, stepFx, clock};
 
   // --- public API used by the probe loop --------------------------------
   const persistent = [];
