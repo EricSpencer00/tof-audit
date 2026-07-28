@@ -566,7 +566,7 @@ if (renderer) {
         if (margin < -1.0) discard;            // some probe truly rules this out
         float ok  = smoothstep(-1.0, 0.0, margin);
         float rim = smoothstep(0.75, 0.0, abs(margin));
-        gl_FragColor = vec4(uCol, ok * (0.12 + 0.36 * rim));
+        gl_FragColor = vec4(uCol, ok * (0.22 + 0.34 * rim));
       }`
   });
   const feasible = new THREE.Mesh(shellGeo, feasibleMat);
@@ -660,8 +660,6 @@ if (renderer) {
     }
   }
   frame();
-
-  window.__dbg = {scene, world, camera, renderer, THREE, clock, anchorFor, reaches, feasibleMat};
 
   // --- public API used by the probe loop --------------------------------
   const persistent = [];
