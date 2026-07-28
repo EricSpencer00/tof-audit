@@ -294,8 +294,17 @@ const statusEl = document.getElementById('gstatus');
 const RADIUS = 1;
 const reduced = matchMedia('(prefers-reduced-motion:reduce)').matches;
 
+// three.js can't parse oklch(), so resolve each token to sRGB via a canvas
 const css = getComputedStyle(document.documentElement);
-const C = n => new THREE.Color(css.getPropertyValue(n).trim());
+const swatch = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+swatch.canvas.width = swatch.canvas.height = 1;
+const C = n => {
+  swatch.fillStyle = '#000';
+  swatch.fillStyle = css.getPropertyValue(n).trim();
+  swatch.fillRect(0,0,1,1);
+  const [r,g,b] = swatch.getImageData(0,0,1,1).data;
+  return new THREE.Color().setRGB(r/255, g/255, b/255, THREE.SRGBColorSpace);
+};
 const INK = C('--ink'), ACCENT = C('--accent'), DIM = C('--dim'), FLOOR = C('--floor');
 
 let renderer;
