@@ -111,6 +111,7 @@ footer b{color:var(--ink);font-weight:600}
 <h2>Notes</h2>
 <p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Not all of that time is flight: about 15 ms goes to connection setup and the server answering, and the fiber between two cities runs roughly 1.35&times; longer than the straight line between them. Take those out, halve what's left, and multiply by 200 km/ms — that is one constraint: you are inside that circle of that city. The shaded lens on the globe is the intersection of every constraint so far — it starts as the whole planet and shrinks with each reply until it locks onto the one region all eight round trips agree on. Congestion and detours only ever make a link look <i>longer</i>, so a short round trip is proof of nearness that cannot be faked in software.</p>
 <p><b>How precise it gets.</b> The solver itself is exact — given clean timings it lands on the true point. What limits it is jitter: 1 ms of timing noise is 100 km of range. In practice a stable connection resolves to a few tens of kilometres, a noisy one to a few hundred. The figure quoted after the coordinates is this run's own uncertainty, measured by how far the answer can move before it stops explaining the readings — not a fixed guess.</p>
+<p><b>When it flags.</b> A mismatch is only declared when a single round trip <i>excludes</i> the location on file — when that city is farther from a server than the reply could possibly reach even granting zero connection overhead, the most generous reading physics allows. That test is one-sided and cannot be argued with, because congestion can only add time. Everything short of it is reported as a question: the best fit landing somewhere else is weak evidence, since a detoured route drags the fit without disproving anything, and a run whose timings allow half the planet is reported as inconclusive rather than as a match.</p>
 <p><b>What it can't do.</b> Estimates land within a few tens of kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
 
 <footer>Runs entirely in your browser. HTTP requests are sent to data centers around the world (AWS S3 regions), but the developer does not store or log any results. <a href="https://github.com/EricSpencer00/tof-audit">Source</a> &middot; <a href="https://ericspencer.us/">Eric Spencer</a></footer>
@@ -120,49 +121,16 @@ footer b{color:var(--ink);font-weight:600}
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}
 </script>
 
+<script src="solver.js"></script>
 <script>
-const ANCHORS = [
-  {host:'s3.us-east-1.amazonaws.com',      city:'N. Virginia', cc:'US', lat:38.9,  lon:-77.4},
-  {host:'s3.us-west-1.amazonaws.com',      city:'N. California',cc:'US', lat:37.4, lon:-121.9},
-  {host:'s3.sa-east-1.amazonaws.com',      city:'São Paulo',   cc:'BR', lat:-23.5, lon:-46.6},
-  {host:'s3.eu-west-1.amazonaws.com',      city:'Dublin',      cc:'IE', lat:53.3,  lon:-6.2},
-  {host:'s3.eu-central-1.amazonaws.com',   city:'Frankfurt',   cc:'DE', lat:50.1,  lon:8.7},
-  {host:'s3.ap-south-1.amazonaws.com',     city:'Mumbai',      cc:'IN', lat:19.1,  lon:72.9},
-  {host:'s3.ap-northeast-1.amazonaws.com', city:'Tokyo',       cc:'JP', lat:35.7,  lon:139.7},
-  {host:'s3.ap-southeast-2.amazonaws.com', city:'Sydney',      cc:'AU', lat:-33.9, lon:151.2},
-];
+// All the geometry and inference lives in solver.js so it can be tested headless
+// (node --test 'test/*.test.js'). This file only probes, draws, and renders.
+const {ANCHORS, CITIES, KM_PER_MS, DETOUR, R_EARTH, HALF_WORLD, haversine, locate, verdict} = TOF;
 
-const CITIES = [
-  ['Chicago',41.9,-87.6],['New York',40.7,-74.0],['Toronto',43.7,-79.4],['Miami',25.8,-80.2],
-  ['Denver',39.7,-105.0],['Los Angeles',34.1,-118.2],['Seattle',47.6,-122.3],['Mexico City',19.4,-99.1],
-  ['Bogotá',4.7,-74.1],['São Paulo',-23.5,-46.6],['Buenos Aires',-34.6,-58.4],['Lisbon',38.7,-9.1],
-  ['London',51.5,-0.1],['Dublin',53.3,-6.2],['Paris',48.9,2.4],['Madrid',40.4,-3.7],
-  ['Barcelona',41.4,2.2],['Amsterdam',52.4,4.9],['Berlin',52.5,13.4],['Warsaw',52.2,21.0],
-  ['Rome',41.9,12.5],['Athens',38.0,23.7],['Istanbul',41.0,29.0],['Kyiv',50.5,30.5],
-  ['Stockholm',59.3,18.1],['Reykjavík',64.1,-21.9],['Moscow',55.8,37.6],['Dubai',25.2,55.3],
-  ['Tel Aviv',32.1,34.8],['Cairo',30.0,31.2],['Lagos',6.5,3.4],['Nairobi',-1.3,36.8],
-  ['Cape Town',-33.9,18.4],['Mumbai',19.1,72.9],['Bengaluru',13.0,77.6],['Bangkok',13.8,100.5],
-  ['Singapore',1.35,103.8],['Bali',-8.4,115.2],['Ho Chi Minh City',10.8,106.7],['Hong Kong',22.3,114.2],
-  ['Seoul',37.6,127.0],['Tokyo',35.7,139.7],['Sydney',-33.9,151.2],['Auckland',-36.8,174.8],
-  ['Honolulu',21.3,-157.9],['Medellín',6.2,-75.6],['Tbilisi',41.7,44.8],['Cape Verde',14.9,-23.5],
-];
-
-const KM_PER_MS = 200;   // ~2/3 c in fibre
-const DETOUR = 1.35;     // real routes are longer than great-circle
-// Everything that isn't propagation: TLS resumption, server handling, and any
-// proxy or VPN hop the browser sits behind. It is the same on every probe, so it
-// behaves exactly like GPS clock bias — an unknown solved for alongside position,
-// not a constant. Runs behind a corporate proxy can carry hundreds of ms of it.
-let OVERHEAD_MS = 15;              // provisional until a run fits the real value
-const MAX_OVERHEAD = 400;          // proxies and VPN hops can be this expensive
-const R_EARTH = 6371;
-
-// A measured round trip is overhead + propagation along a route that is longer
-// than the great circle. Strip both back out to get a distance on the sphere,
-// and run the same model forward to predict what a given position should measure.
-const HALF_WORLD = Math.PI * R_EARTH;   // 20,015 km — nowhere on Earth is farther
-const rangeKm  = rtt => Math.max(0, rtt - OVERHEAD_MS) / 2 * KM_PER_MS / DETOUR;
-const predictMs = km => OVERHEAD_MS + km * DETOUR / KM_PER_MS * 2;
+// Overhead is provisional until a run fits the real value; the rings drawn while
+// probing use the default and get recalibrated once the solver reports back.
+let OVERHEAD_MS = TOF.DEFAULT_OVERHEAD;
+const rangeKm = rtt => TOF.rangeKm(rtt, OVERHEAD_MS);
 
 const $ = s => document.querySelector(s);
 const sel = $('#declared'), rowsEl = $('#rows');
@@ -172,13 +140,6 @@ CITIES.slice().sort((a,b)=>a[0].localeCompare(b[0])).forEach(c=>{
   o.value=c[0]; o.textContent=c[0]; sel.appendChild(o);
 });
 sel.value='Chicago';
-
-function haversine(a,b,c,d){
-  const r=Math.PI/180;
-  const dLat=(c-a)*r,dLon=(d-b)*r;
-  const h=Math.sin(dLat/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin(dLon/2)**2;
-  return 2*R_EARTH*Math.asin(Math.min(1,Math.sqrt(h)));
-}
 
 const nodes = ANCHORS.map(a=>{
   const el=document.createElement('div');
@@ -233,74 +194,6 @@ async function measure(node, {min=3, max=9, settle=2, epsilon=0.6}={}){
   window.globe?.range(node.a, rangeKm(node.rtt));
 }
 
-// How badly a candidate position explains the readings, given a fixed overhead.
-// Predicting a longer trip than was actually measured is physically impossible,
-// so that direction is penalised hard; the other direction is just slow routing.
-function residual(lat, lon, live, oh){
-  let err=0;
-  for(const n of live){
-    const d = oh + haversine(lat,lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2 - n.rtt;
-    err += d*d * (d>0 ? 4 : 1);
-  }
-  return err;
-}
-
-// Overhead is the same stack on every probe, so fit it once per run rather than
-// assuming 15 ms — it is the single largest systematic error in the estimate.
-// The residual is convex in overhead, so a ternary search lands on it exactly;
-// stepping a fixed grid instead leaves tens of km of bias even on clean data.
-function fitAt(lat, lon, live){
-  let lo=0, hi=MAX_OVERHEAD;
-  for(let i=0;i<34;i++){
-    const m1 = lo+(hi-lo)/3, m2 = hi-(hi-lo)/3;
-    if(residual(lat,lon,live,m1) < residual(lat,lon,live,m2)) hi=m2; else lo=m1;
-  }
-  const oh=(lo+hi)/2;
-  return {err:residual(lat,lon,live,oh), oh};
-}
-
-// Coarse sweep, then repeatedly tighten the box around the winner. The old
-// single 2° pass quantised every answer to ~220 km no matter how good the data.
-function locate(live){
-  let best=null;
-  for(let lat=-56;lat<=72;lat+=2)
-    for(let lon=-180;lon<180;lon+=2){
-      const f=fitAt(lat,lon,live);
-      if(!best||f.err<best.err) best={lat,lon,...f};
-    }
-  for(const [span,step] of [[2,0.5],[0.5,0.12],[0.12,0.03],[0.03,0.008]]){
-    const c=best;
-    for(let lat=c.lat-span; lat<=c.lat+span+1e-9; lat+=step)
-      for(let lon=c.lon-span; lon<=c.lon+span+1e-9; lon+=step){
-        if(lat<-85||lat>85) continue;
-        const f=fitAt(lat,lon,live);
-        if(f.err<best.err) best={lat,lon,...f};
-      }
-  }
-  // How far can the answer move before the fit meaningfully degrades? That, not
-  // the grid step, is the honest precision of this method.
-  const tol = best.err*1.25 + 4;
-  let radius = 0;
-  for(let b=0; b<24; b++){
-    const brg = b/24*Math.PI*2;
-    let lo=0, hi=9000;                              // km along this bearing
-    for(let it=0; it<14; it++){
-      const mid=(lo+hi)/2;
-      const dLat = mid/111.32*Math.cos(brg);
-      const dLon = mid/(111.32*Math.max(0.15,Math.cos(best.lat*Math.PI/180)))*Math.sin(brg);
-      if(residual(best.lat+dLat, best.lon+dLon, live, best.oh) <= tol) lo=mid; else hi=mid;
-    }
-    radius = Math.max(radius, lo);
-  }
-  best.radius = radius;
-  return best;
-}
-
-function nearestCity(lat,lon){
-  return CITIES.map(c=>({name:c[0],d:haversine(lat,lon,c[1],c[2])}))
-               .sort((a,b)=>a.d-b.d)[0];
-}
-
 $('#run').addEventListener('click', async ()=>{
   const btn=$('#run'); btn.disabled=true; btn.textContent='Probing…';
   $('#verdict').classList.remove('show');
@@ -349,31 +242,49 @@ $('#run').addEventListener('click', async ()=>{
     n.fl.style.left=Math.min(100,floorMs/max*100)+'%';
   });
 
-  const near=nearestCity(fix.lat,fix.lon);
-  const dec=CITIES.find(c=>c[0]===sel.value);
-  const gap=haversine(fix.lat,fix.lon,dec[1],dec[2]);
-  const closest=live.slice().sort((a,b)=>a.rtt-b.rtt)[0];
-  const radius=Math.round(rangeKm(closest.rtt));
+  const dc = CITIES.find(c=>c[0]===sel.value);
+  const declared = {name:dc[0], lat:dc[1], lon:dc[2]};
+  const v = verdict({fix, live, declared, cities:CITIES});
 
+  const km0 = n => Math.round(n).toLocaleString();
   const prec = fix.radius < 100 ? 2 : fix.radius < 600 ? 1 : 0;
   const coord = `${Math.abs(fix.lat).toFixed(prec)}°${fix.lat<0?'S':'N'} ${Math.abs(fix.lon).toFixed(prec)}°${fix.lon<0?'W':'E'}`;
-  // if the answer can wander this far and still fit, the probes simply did not
-  // constrain it — say so rather than quoting a number that sounds like a bound
-  const loose = fix.radius >= 8900;
-  const spread = fix.radius < 1 ? '<1' : Math.round(fix.radius).toLocaleString();
-  const flagged = gap>1200;
-  window.globe?.fix(fix, live.map(n=>n.a), near.name);
-  $('#vtitle').textContent = flagged ? 'Mismatch — flagged for review' : 'Consistent with file';
-  $('#vbody').innerHTML = flagged
-    ? `Fastest link is <b>${closest.a.city}</b> at <b>${Math.round(closest.rtt)} ms</b>, which places this
-       browser within <b>${radius.toLocaleString()} km</b> of it. Best fit across all probes is
-       <b>${coord}</b> ${loose?'(<b>poorly constrained</b> — the timings allow most of the planet)':`<b>&plusmn;${spread} km</b>`} — nearest major city <b>${near.name}</b>, about
-       <b>${Math.round(gap).toLocaleString()} km</b> from <b>${dec[0]}</b> on file.
-       No software setting can shorten a round trip, so the gap needs an explanation.`
-    : `Best fit across all probes is <b>${coord}</b> ${loose?'(<b>poorly constrained</b>)':`<b>&plusmn;${spread} km</b>`} — nearest major city
-       <b>${near.name}</b>, about <b>${Math.round(gap).toLocaleString()} km</b> from
-       <b>${dec[0]}</b> on file, and inside this run's own uncertainty. Nothing to action.`;
-  $('#verdict').className = 'verdict show '+(flagged?'flag':'clear');
+  const spread = fix.radius < 1 ? '<1' : km0(fix.radius);
+  // only name a nearest city when it is genuinely near and adds something the
+  // declared city hasn't already said
+  const nearby = v.near && v.near.name !== declared.name
+    ? `, nearest major city <b>${v.near.name}</b>` : '';
+  const lead = `Fastest link is <b>${v.closest.city}</b> at <b>${Math.round(v.closest.rtt)} ms</b>,
+    which places this browser within <b>${km0(v.closest.ceilKm)} km</b> of it.`;
+  const bestFit = `Best fit across all probes is <b>${coord}</b> <b>&plusmn;${spread} km</b>${nearby}`;
+
+  window.globe?.fix(fix, live.map(n=>n.a), v.near ? v.near.name : coord);
+  $('#vtitle').textContent = v.title;
+
+  // One template per verdict level, each using only what that level actually
+  // tested — the old copy asserted "inside this run's own uncertainty" on every
+  // clear result whether or not anything had checked it.
+  const w = v.impossible[0];
+  $('#vbody').innerHTML =
+    v.level === 'flag' ? `The <b>${w.city}</b> probe answered in <b>${Math.round(w.rtt)} ms</b>.
+        Even granting zero connection overhead — the most generous reading physics allows —
+        that puts this browser within <b>${km0(w.ceilKm)} km</b> of ${w.city}, but
+        <b>${declared.name}</b> is <b>${km0(w.distKm)} km</b> away. Congestion and detours can only
+        ever make a link look <i>longer</i>, so no software setting produces this reading from
+        ${declared.name}. ${bestFit}.`
+  : v.level === 'loose' ? `${lead} Beyond that, the answer can wander <b>${spread} km</b> and still
+        explain every reading, so these timings allow most of the planet — a slow or
+        heavily proxied connection looks like this. Nothing here either confirms or
+        contradicts <b>${declared.name}</b>.`
+  : v.level === 'soft' ? `${bestFit} — about <b>${km0(v.gap)} km</b> from <b>${declared.name}</b> on
+        file, which is outside this run's own uncertainty. But no individual round trip rules
+        ${declared.name} out, and congestion or an unusual route can pull the fit this far,
+        so treat this as a question rather than a finding.`
+  : `${bestFit} — about <b>${km0(v.gap)} km</b> from <b>${declared.name}</b> on file, inside this
+        run's own uncertainty, and no probe contradicts it. Nothing to action.`;
+
+  $('#verdict').className = 'verdict show ' +
+    (v.level === 'flag' ? 'flag' : v.level === 'clear' ? 'clear' : '');
 });
 </script>
 
