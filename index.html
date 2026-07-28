@@ -154,6 +154,7 @@ const R_EARTH = 6371;
 // A measured round trip is overhead + propagation along a route that is longer
 // than the great circle. Strip both back out to get a distance on the sphere,
 // and run the same model forward to predict what a given position should measure.
+const HALF_WORLD = Math.PI * R_EARTH;   // 20,015 km — nowhere on Earth is farther
 const rangeKm  = rtt => Math.max(0, rtt - OVERHEAD_MS) / 2 * KM_PER_MS / DETOUR;
 const predictMs = km => OVERHEAD_MS + km * DETOUR / KM_PER_MS * 2;
 
@@ -214,7 +215,9 @@ async function measure(node, samples=4){
   node.rtt = best===Infinity ? null : best;
   if(node.rtt===null){ node.rttEl.textContent='no route'; node.kmEl.textContent='—'; return; }
   node.rttEl.textContent = Math.round(node.rtt)+' ms';
-  node.kmEl.textContent  = Math.round(rangeKm(node.rtt)).toLocaleString()+' km';
+  const km = rangeKm(node.rtt);
+  node.kmEl.textContent = km >= HALF_WORLD ? 'unbounded'
+                        : Math.round(km).toLocaleString()+' km';
   window.globe?.range(node.a, rangeKm(node.rtt));
 }
 
