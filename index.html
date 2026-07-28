@@ -221,20 +221,63 @@ async function measure(node, samples=4){
   window.globe?.range(node.a, rangeKm(node.rtt));
 }
 
-// coarse grid search for the position that best fits all round trips
+// How badly a candidate position explains the readings, given a fixed overhead.
+// Predicting a longer trip than was actually measured is physically impossible,
+// so that direction is penalised hard; the other direction is just slow routing.
+function residual(lat, lon, live, oh){
+  let err=0;
+  for(const n of live){
+    const d = oh + haversine(lat,lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2 - n.rtt;
+    err += d*d * (d>0 ? 4 : 1);
+  }
+  return err;
+}
+
+// Overhead is the same stack on every probe, so fit it once per run rather than
+// assuming 15 ms — it is the single largest systematic error in the estimate.
+function fitAt(lat, lon, live){
+  let best=null;
+  for(let oh=0; oh<=40; oh+=2){
+    const err = residual(lat, lon, live, oh);
+    if(!best || err<best.err) best={err, oh};
+  }
+  return best;
+}
+
+// Coarse sweep, then repeatedly tighten the box around the winner. The old
+// single 2° pass quantised every answer to ~220 km no matter how good the data.
 function locate(live){
   let best=null;
-  for(let lat=-56;lat<=72;lat+=2){
+  for(let lat=-56;lat<=72;lat+=2)
     for(let lon=-180;lon<180;lon+=2){
-      let err=0;
-      for(const n of live){
-        const predicted = predictMs(haversine(lat,lon,n.a.lat,n.a.lon));
-        const d = predicted - n.rtt;
-        err += d*d * (d>0 ? 4 : 1);   // penalise "closer than physics allows" hard
-      }
-      if(!best||err<best.err) best={lat,lon,err};
+      const f=fitAt(lat,lon,live);
+      if(!best||f.err<best.err) best={lat,lon,...f};
     }
+  for(const [span,step] of [[2,0.5],[0.5,0.12],[0.12,0.03],[0.03,0.008]]){
+    const c=best;
+    for(let lat=c.lat-span; lat<=c.lat+span+1e-9; lat+=step)
+      for(let lon=c.lon-span; lon<=c.lon+span+1e-9; lon+=step){
+        if(lat<-85||lat>85) continue;
+        const f=fitAt(lat,lon,live);
+        if(f.err<best.err) best={lat,lon,...f};
+      }
   }
+  // How far can the answer move before the fit meaningfully degrades? That, not
+  // the grid step, is the honest precision of this method.
+  const tol = best.err*1.25 + 4;
+  let radius = 0;
+  for(let b=0; b<24; b++){
+    const brg = b/24*Math.PI*2;
+    let lo=0, hi=4000;                              // km along this bearing
+    for(let it=0; it<14; it++){
+      const mid=(lo+hi)/2;
+      const dLat = mid/111.32*Math.cos(brg);
+      const dLon = mid/(111.32*Math.max(0.15,Math.cos(best.lat*Math.PI/180)))*Math.sin(brg);
+      if(residual(best.lat+dLat, best.lon+dLon, live, best.oh) <= tol) lo=mid; else hi=mid;
+    }
+    radius = Math.max(radius, lo);
+  }
+  best.radius = radius;
   return best;
 }
 
@@ -268,7 +311,7 @@ $('#run').addEventListener('click', async ()=>{
 
   const fix=locate(live);
   live.forEach(n=>{
-    const floorMs = predictMs(haversine(fix.lat,fix.lon,n.a.lat,n.a.lon));
+    const floorMs = fix.oh + haversine(fix.lat,fix.lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2;
     n.fl.style.display='block';
     n.fl.style.left=Math.min(100,floorMs/max*100)+'%';
   });
@@ -279,19 +322,21 @@ $('#run').addEventListener('click', async ()=>{
   const closest=live.slice().sort((a,b)=>a.rtt-b.rtt)[0];
   const radius=Math.round(rangeKm(closest.rtt));
 
-  const coord = `${Math.abs(fix.lat).toFixed(0)}°${fix.lat<0?'S':'N'} ${Math.abs(fix.lon).toFixed(0)}°${fix.lon<0?'W':'E'}`;
+  const prec = fix.radius < 100 ? 2 : fix.radius < 600 ? 1 : 0;
+  const coord = `${Math.abs(fix.lat).toFixed(prec)}°${fix.lat<0?'S':'N'} ${Math.abs(fix.lon).toFixed(prec)}°${fix.lon<0?'W':'E'}`;
+  const spread = fix.radius < 1 ? '<1' : Math.round(fix.radius).toLocaleString();
   const flagged = gap>1200;
   window.globe?.fix(fix, live.map(n=>n.a), near.name);
   $('#vtitle').textContent = flagged ? 'Mismatch — flagged for review' : 'Consistent with file';
   $('#vbody').innerHTML = flagged
     ? `Fastest link is <b>${closest.a.city}</b> at <b>${Math.round(closest.rtt)} ms</b>, which places this
        browser within <b>${radius.toLocaleString()} km</b> of it. Best fit across all probes is
-       <b>${coord}</b> — nearest major city <b>${near.name}</b>, about
+       <b>${coord} &plusmn;${spread} km</b> — nearest major city <b>${near.name}</b>, about
        <b>${Math.round(gap).toLocaleString()} km</b> from <b>${dec[0]}</b> on file.
        No software setting can shorten a round trip, so the gap needs an explanation.`
-    : `Best fit across all probes is <b>${coord}</b> — nearest major city <b>${near.name}</b>,
-       about <b>${Math.round(gap).toLocaleString()} km</b> from <b>${dec[0]}</b> on file.
-       That's inside normal error for this method. Nothing to action.`;
+    : `Best fit across all probes is <b>${coord} &plusmn;${spread} km</b> — nearest major city
+       <b>${near.name}</b>, about <b>${Math.round(gap).toLocaleString()} km</b> from
+       <b>${dec[0]}</b> on file, and inside this run's own uncertainty. Nothing to action.`;
   $('#verdict').className = 'verdict show '+(flagged?'flag':'clear');
 });
 </script>
@@ -455,7 +500,7 @@ if (renderer) {
     return new THREE.ShaderMaterial({
       transparent:true, depthWrite:false, side:THREE.FrontSide,
       uniforms:{uC:{value:new THREE.Vector3(0,1,0)}, uA:{value:0},
-                uCol:{value:new THREE.Color(color)}, uOp:{value:0.16}},
+                uCol:{value:new THREE.Color(color)}, uOp:{value:0.11}},
       vertexShader:`varying vec3 vN;
         void main(){ vN = normalize(position);
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
@@ -573,7 +618,6 @@ if (renderer) {
     // km = how far this city's round trip reaches; the patch grows to it and stops
     ping(a, km){
       const rec = anchorFor.get(a.host); if(!rec) return;
-      fx.push({mesh:ringAt(rec.p, ACCENT, 0.7), born:clock.elapsedTime, life:0.7, kind:'ping'});
       if(!km) return;
       if(!rec.reach){
         const i = reaches.length;
@@ -602,8 +646,8 @@ if (renderer) {
       const dot = new THREE.Mesh(new THREE.SphereGeometry(0.022, 16, 12),
         new THREE.MeshBasicMaterial({color:FLOOR}));
       dot.position.copy(p); world.add(dot); persistent.push(dot);
-      persistent.push(capAt(f.lat, f.lon, 0.055, FLOOR, 0.9));
-      fx.push({mesh:ringAt(p, FLOOR, 0.9), born:clock.elapsedTime, life:2.2, kind:'ping'});
+      const rk = Math.max(25, f.radius||0);        // floor it so it stays visible
+      persistent.push(capAt(f.lat, f.lon, rk/R_EARTH, FLOOR, 0.9));
       anchors.forEach((a,i)=>{
         const line = arc(f, a, FLOOR);
         persistent.push(line);
