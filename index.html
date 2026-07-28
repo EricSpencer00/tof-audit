@@ -368,7 +368,7 @@ if (renderer) {
     }
     const g=new THREE.BufferGeometry().setFromPoints(pts);
     world.add(new THREE.Points(g, new THREE.PointsMaterial({
-      color:INK, size:0.0125, sizeAttenuation:true, transparent:true, opacity:0.72
+      color:INK, size:0.0135, sizeAttenuation:true, transparent:true, opacity:0.72
     })));
   };
   img.src = 'land-mask.png';
@@ -495,8 +495,6 @@ if (renderer) {
   }
   frame();
 
-  window.__dbg = {scene, world, camera, renderer, THREE};
-
   // --- public API used by the probe loop --------------------------------
   const persistent = [];
   window.globe = {
@@ -515,7 +513,7 @@ if (renderer) {
       const rec = anchorFor.get(a.host); if(!rec) return;
       rec.live=false; rec.mesh.scale.setScalar(1); rec.mesh.material.color.copy(INK);
       const ang = Math.min(Math.PI*0.98, km/DETOUR/R_EARTH);
-      const cap = capAt(a.lat, a.lon, ang, ACCENT, 0.28);
+      const cap = capAt(a.lat, a.lon, ang, ACCENT, 0.42);
       persistent.push(cap);
     },
     fix(f, anchors, name){
