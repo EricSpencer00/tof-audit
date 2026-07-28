@@ -104,12 +104,12 @@ footer b{color:var(--ink);font-weight:600}
 <div id="rows"></div>
 
 <div class="legend">
-  <span><i class="key" style="background:var(--accent);opacity:.55"></i>measured round trip &middot; shaded reach on the globe</span>
+  <span><i class="key" style="background:var(--accent);opacity:.55"></i>shaded lens = everywhere the timings still allow</span>
   <span><i class="key" style="background:var(--floor);width:3px;height:11px;border-radius:1px"></i>physical floor from estimated position</span>
 </div>
 
 <h2>Notes</h2>
-<p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Not all of that time is flight: about 15 ms goes to connection setup and the server answering, and the fiber between two cities runs roughly 1.35&times; longer than the straight line between them. Take those out, halve what's left, and multiply by 200 km/ms — that is how far the patch spreads from each city on the globe. Do it against eight cities at once and the patch they all share is the ground you are standing on. Congestion and detours only ever make a link look <i>longer</i>, so a short round trip is proof of nearness that cannot be faked in software.</p>
+<p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Not all of that time is flight: about 15 ms goes to connection setup and the server answering, and the fiber between two cities runs roughly 1.35&times; longer than the straight line between them. Take those out, halve what's left, and multiply by 200 km/ms — that is one constraint: you are inside that circle of that city. The shaded lens on the globe is the intersection of every constraint so far — it starts as the whole planet and shrinks with each reply until it locks onto the one region all eight round trips agree on. Congestion and detours only ever make a link look <i>longer</i>, so a short round trip is proof of nearness that cannot be faked in software.</p>
 <p><b>How precise it gets.</b> The solver itself is exact — given clean timings it lands on the true point. What limits it is jitter: 1 ms of timing noise is 100 km of range. In practice a stable connection resolves to a few tens of kilometres, a noisy one to a few hundred. The figure quoted after the coordinates is this run's own uncertainty, measured by how far the answer can move before it stops explaining the readings — not a fixed guess.</p>
 <p><b>What it can't do.</b> Estimates land within a few tens of kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
 
@@ -471,7 +471,7 @@ if (renderer) {
     const p = ll2v(a.lat, a.lon, RADIUS*1.01);
     const m = new THREE.Mesh(markerGeo, new THREE.MeshBasicMaterial({color:DIM}));
     m.position.copy(p); world.add(m);
-    anchorFor.set(a.host, {a, p, mesh:m, reach:null, rim:null, ang:0, target:0});
+    anchorFor.set(a.host, {a, p, mesh:m, slot:undefined, ang:Math.PI, target:Math.PI});
   }
   const reaches = [];              // one growing patch per probed city
 
@@ -528,28 +528,44 @@ if (renderer) {
   // max distance the wire allows, as an angle on the sphere
   const kmToAngle = km => Math.min(Math.PI*0.98, km/R_EARTH);   // km is already great-circle
 
-  // The reachable region: everything within `uA` radians of `uC` is somewhere the
-  // round trip permits. Painted as a shaded patch rather than a bare circle, so a
-  // wide reach reads as more of the world covered instead of a line running away.
+  // The feasible region: the set of points consistent with EVERY probe so far.
+  // One shader, all constraints. Each city's round trip is a cap "you are within
+  // this angle of me"; the answer is their intersection, so the shaded region
+  // starts as the whole planet and can only shrink as replies land. That
+  // shrinking lens IS the triangulation — it locks onto one place and stops.
+  const MAXA = 8;
   const shellGeo = new THREE.SphereGeometry(RADIUS, 96, 64);
-  function reachMat(color){
-    return new THREE.ShaderMaterial({
-      transparent:true, depthWrite:false, side:THREE.FrontSide,
-      uniforms:{uC:{value:new THREE.Vector3(0,1,0)}, uA:{value:0},
-                uCol:{value:new THREE.Color(color)}, uOp:{value:0.11}},
-      vertexShader:`varying vec3 vN;
-        void main(){ vN = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
-      fragmentShader:`uniform vec3 uC; uniform float uA; uniform vec3 uCol; uniform float uOp;
-        varying vec3 vN;
-        void main(){
-          float a = acos(clamp(dot(normalize(vN), normalize(uC)), -1.0, 1.0));
-          if (a > uA) discard;                       // outside what the time allows
-          float rim = smoothstep(uA - 0.055, uA, a); // bright edge = the limit itself
-          gl_FragColor = vec4(uCol, uOp * (0.42 + 0.58 * rim));
-        }`
-    });
-  }
+  const feasibleMat = new THREE.ShaderMaterial({
+    transparent:true, depthWrite:false, side:THREE.FrontSide,
+    uniforms:{
+      uC:{value:Array.from({length:MAXA},()=>new THREE.Vector3(0,1,0))},
+      uA:{value:new Float32Array(MAXA).fill(Math.PI)},
+      uN:{value:0},
+      uCol:{value:ACCENT.clone()}
+    },
+    vertexShader:`varying vec3 vN;
+      void main(){ vN = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader:`uniform vec3 uC[${MAXA}]; uniform float uA[${MAXA}];
+      uniform int uN; uniform vec3 uCol;
+      varying vec3 vN;
+      void main(){
+        if (uN == 0) discard;
+        vec3 n = normalize(vN);
+        float margin = 1e3;                    // distance inside the tightest cap
+        for (int i = 0; i < ${MAXA}; i++){
+          if (i >= uN) break;
+          float a = acos(clamp(dot(n, uC[i]), -1.0, 1.0));
+          margin = min(margin, uA[i] - a);
+        }
+        if (margin < 0.0) discard;             // some probe rules this point out
+        float rim = smoothstep(0.045, 0.0, margin);   // edge of what remains
+        gl_FragColor = vec4(uCol, 0.10 + 0.38 * rim);
+      }`
+  });
+  const feasible = new THREE.Mesh(shellGeo, feasibleMat);
+  feasible.scale.setScalar(1.004);
+  world.add(feasible);
 
   function arc(from, to, color){
     const a = ll2v(from.lat, from.lon, RADIUS), b = ll2v(to.lat, to.lon, RADIUS);
@@ -603,12 +619,12 @@ if (renderer) {
     stepFx(t);
     for(const [,rec] of anchorFor){
       if(rec.live) rec.mesh.scale.setScalar(1 + 0.35*Math.sin(t*6));
-      if(!rec.reach) continue;
-      // ease out to the reach the round trip allows, then stop dead there
-      if(Math.abs(rec.target - rec.ang) > 1e-4){
+      if(rec.slot === undefined) continue;
+      // tighten toward the reach the round trip allows, then hold there — the
+      // feasible lens shrinks and locks; it never grows back
+      if(rec.ang - rec.target > 1e-4){
         rec.ang += (rec.target - rec.ang) * Math.min(1, dt*2.6);
-        rec.reach.material.uniforms.uA.value = rec.ang;
-        writeCap(rec.rim.geometry, rec.rim.userData.frame, Math.max(1e-4, rec.ang));
+        feasibleMat.uniforms.uA.value[rec.slot] = rec.ang;
       }
     }
     renderer.render(scene, camera);
@@ -639,6 +655,8 @@ if (renderer) {
   }
   frame();
 
+  window.__dbg = {scene, world, camera, renderer, THREE, clock, anchorFor, reaches, feasibleMat};
+
   // --- public API used by the probe loop --------------------------------
   const persistent = [];
   window.globe = {
@@ -653,26 +671,27 @@ if (renderer) {
     ping(a, km){
       const rec = anchorFor.get(a.host); if(!rec) return;
       if(!km) return;
-      if(!rec.reach){
-        const i = reaches.length;
-        const mat = reachMat(ACCENT);
-        mat.uniforms.uC.value.copy(ll2v(a.lat, a.lon, 1));
-        // nudge each shell apart so overlapping patches don't z-fight
-        const mesh = new THREE.Mesh(shellGeo, mat);
-        mesh.scale.setScalar(1.003 + i*0.0007);
-        world.add(mesh);
-        rec.reach = mesh;
-        rec.rim = capAt(a.lat, a.lon, 1e-4, ACCENT, 0.5);
+      if(rec.slot === undefined){
+        rec.slot = reaches.length;
+        rec.ang = Math.PI;                 // starts allowing the whole planet
+        feasibleMat.uniforms.uC.value[rec.slot].copy(ll2v(a.lat, a.lon, 1));
+        feasibleMat.uniforms.uA.value[rec.slot] = rec.ang;
+        feasibleMat.uniforms.uN.value = reaches.length + 1;
         reaches.push(rec);
       }
-      // a faster sample can only tighten the reach, never widen it
+      // a faster sample can only tighten the constraint, never loosen it
       const ang = kmToAngle(km);
       rec.target = rec.target ? Math.min(rec.target, ang) : ang;
     },
     range(a, km){
       const rec = anchorFor.get(a.host); if(!rec) return;
       rec.live=false; rec.mesh.scale.setScalar(1); rec.mesh.material.color.copy(INK);
-      if(rec.reach) rec.target = kmToAngle(km);
+      if(rec.slot !== undefined){
+        // recalibration may tighten OR relax this constraint — apply it exactly
+        rec.target = kmToAngle(km);
+        rec.ang = Math.max(rec.ang, rec.target);
+        feasibleMat.uniforms.uA.value[rec.slot] = rec.ang;
+      }
     },
     fix(f, anchors, name){
       statusEl.textContent = 'fix · ' + name.toLowerCase();
@@ -695,10 +714,10 @@ if (renderer) {
       for(const m of persistent.splice(0)){ world.remove(m); m.geometry.dispose?.(); m.material.dispose(); }
       for(const f of fx.splice(0)){ world.remove(f.mesh); f.mesh.material.dispose(); }
       for(const r of reaches.splice(0)){
-        world.remove(r.reach); r.reach.material.dispose();   // shell geometry is shared
-        world.remove(r.rim); r.rim.geometry.dispose(); r.rim.material.dispose();
-        r.reach=null; r.rim=null; r.ang=0; r.target=0;
+        r.slot=undefined; r.ang=Math.PI; r.target=Math.PI;
       }
+      feasibleMat.uniforms.uN.value = 0;
+      feasibleMat.uniforms.uA.value.fill(Math.PI);
       for(const [,r] of anchorFor){ r.live=false; r.mesh.scale.setScalar(1); r.mesh.material.color.copy(DIM); }
       statusEl.textContent='probing…';
     }
