@@ -100,7 +100,7 @@ footer b{color:var(--ink);font-weight:600}
 </div>
 
 <h2>Probe results</h2>
-<div class="colhead"><span>Target</span><span>Round trip</span><span>Max range</span></div>
+<div class="colhead"><span>Target</span><span>Round trip</span><span>Est. range</span></div>
 <div id="rows"></div>
 
 <div class="legend">
@@ -109,8 +109,8 @@ footer b{color:var(--ink);font-weight:600}
 </div>
 
 <h2>Notes</h2>
-<p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Divide by two, multiply by 200 km/ms, and you get the furthest that server could possibly be — the ring that expands on the globe. Do it against eight cities at once and the overlap of those rings is a circle you are standing inside. Congestion and server delay only ever make a link look <i>longer</i> — so a short round trip is proof of nearness that cannot be faked in software.</p>
-<p><b>What it can't do.</b> Estimates land within a few hundred kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. Treat a mismatch as a question, never an answer.</p>
+<p><b>How it reads.</b> Each probe opens a connection to a server in a known city and times the round trip. Not all of that time is flight: about 15 ms goes to connection setup and the server answering, and the fiber between two cities runs roughly 1.35&times; longer than the straight line between them. Take those out, halve what's left, and multiply by 200 km/ms — that is the ring that sweeps out from each city on the globe. Do it against eight cities at once and the overlap of those rings is a circle you are standing inside. Congestion and detours only ever make a link look <i>longer</i>, so a short round trip is proof of nearness that cannot be faked in software.</p>
+<p><b>What it can't do.</b> Estimates land within a few hundred kilometres at best, and routing that detours (satellite links, corporate tunnels, congested peering) inflates every reading and pushes the guess outward. The 15 ms of overhead and the 1.35&times; detour factor are typical values, not measurements of your particular path — a slow server or an unusually straight route moves the rings either way. Treat a mismatch as a question, never an answer.</p>
 
 <footer>Runs entirely in your browser — nothing is sent anywhere or stored. <a href="https://github.com/EricSpencer00/tof-audit">Source</a> &middot; <a href="https://ericspencer.us/">Eric Spencer</a></footer>
 </div>
@@ -148,7 +148,14 @@ const CITIES = [
 
 const KM_PER_MS = 200;   // ~2/3 c in fibre
 const DETOUR = 1.35;     // real routes are longer than great-circle
+const OVERHEAD_MS = 15;  // TLS resumption + server handling: not propagation
 const R_EARTH = 6371;
+
+// A measured round trip is overhead + propagation along a route that is longer
+// than the great circle. Strip both back out to get a distance on the sphere,
+// and run the same model forward to predict what a given position should measure.
+const rangeKm  = rtt => Math.max(0, rtt - OVERHEAD_MS) / 2 * KM_PER_MS / DETOUR;
+const predictMs = km => OVERHEAD_MS + km * DETOUR / KM_PER_MS * 2;
 
 const $ = s => document.querySelector(s);
 const sel = $('#declared'), rowsEl = $('#rows');
@@ -202,13 +209,13 @@ async function measure(node, samples=4){
     if(t!==null) best=Math.min(best,t);
     node.rttEl.textContent = best===Infinity ? '…' : Math.round(best)+' ms';
     node.el.classList.remove('pending');
-    window.globe?.ping(node.a, best===Infinity ? null : best/2*KM_PER_MS);
+    window.globe?.ping(node.a, best===Infinity ? null : rangeKm(best));
   }
   node.rtt = best===Infinity ? null : best;
   if(node.rtt===null){ node.rttEl.textContent='no route'; node.kmEl.textContent='—'; return; }
   node.rttEl.textContent = Math.round(node.rtt)+' ms';
-  node.kmEl.textContent  = Math.round(node.rtt/2*KM_PER_MS).toLocaleString()+' km';
-  window.globe?.range(node.a, node.rtt/2*KM_PER_MS);
+  node.kmEl.textContent  = Math.round(rangeKm(node.rtt)).toLocaleString()+' km';
+  window.globe?.range(node.a, rangeKm(node.rtt));
 }
 
 // coarse grid search for the position that best fits all round trips
@@ -218,7 +225,7 @@ function locate(live){
     for(let lon=-180;lon<180;lon+=2){
       let err=0;
       for(const n of live){
-        const predicted = haversine(lat,lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2;
+        const predicted = predictMs(haversine(lat,lon,n.a.lat,n.a.lon));
         const d = predicted - n.rtt;
         err += d*d * (d>0 ? 4 : 1);   // penalise "closer than physics allows" hard
       }
@@ -258,7 +265,7 @@ $('#run').addEventListener('click', async ()=>{
 
   const fix=locate(live);
   live.forEach(n=>{
-    const floorMs = haversine(fix.lat,fix.lon,n.a.lat,n.a.lon)*DETOUR/KM_PER_MS*2;
+    const floorMs = predictMs(haversine(fix.lat,fix.lon,n.a.lat,n.a.lon));
     n.fl.style.display='block';
     n.fl.style.left=Math.min(100,floorMs/max*100)+'%';
   });
@@ -267,7 +274,7 @@ $('#run').addEventListener('click', async ()=>{
   const dec=CITIES.find(c=>c[0]===sel.value);
   const gap=haversine(fix.lat,fix.lon,dec[1],dec[2]);
   const closest=live.slice().sort((a,b)=>a.rtt-b.rtt)[0];
-  const radius=Math.round(closest.rtt/2*KM_PER_MS);
+  const radius=Math.round(rangeKm(closest.rtt));
 
   const coord = `${Math.abs(fix.lat).toFixed(0)}°${fix.lat<0?'S':'N'} ${Math.abs(fix.lon).toFixed(0)}°${fix.lon<0?'W':'E'}`;
   const flagged = gap>1200;
@@ -434,7 +441,7 @@ if (renderer) {
   }
 
   // max distance the wire allows, as an angle on the sphere
-  const kmToAngle = km => Math.min(Math.PI*0.98, km/DETOUR/R_EARTH);
+  const kmToAngle = km => Math.min(Math.PI*0.98, km/R_EARTH);   // km is already great-circle
 
   function arc(from, to, color){
     const a = ll2v(from.lat, from.lon, RADIUS), b = ll2v(to.lat, to.lon, RADIUS);
