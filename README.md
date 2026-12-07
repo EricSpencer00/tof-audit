@@ -10,6 +10,7 @@ one into a maximum possible distance, and intersects those ranges on a 3D globe 
 you actually are. Congestion and server delay only ever make a link look *longer*, so a short round
 trip is proof of nearness that cannot be faked in software.
 
+- **Eight regions.** Times the round trip to AWS regions in eight known cities.
 - Pure client-side. No backend, no analytics, nothing leaves the browser.
 - Globe rendered with three.js; land is sampled from a 1-bit equirectangular mask (`land-mask.png`).
 - Estimate is a coarse grid search minimising squared error against the measured RTTs, penalising
